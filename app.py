@@ -1,4 +1,5 @@
 import re
+import requests
 import streamlit as st
 import pandas as pd
 import yfinance as yf
@@ -7,7 +8,7 @@ from model import Kronos, KronosTokenizer, KronosPredictor
 
 st.set_page_config(page_title="Kronos 股價預測工具", layout="wide")
 st.title("📈 Kronos K 線走勢預測")
-st.caption("輸入任何股票或加密貨幣代碼即可預測（台股直接輸入數字如 2330、2303、0050；美股輸入如 NVDA、AAPL；加密貨幣如 BTC-USD）。僅供研究觀察，非投資建議。")
+st.caption("台股直接輸入數字如 2330、2303、0050（使用 FinMind 資料源，避開雲端限流）；美股輸入如 NVDA、AAPL；加密貨幣如 BTC-USD。僅供研究觀察，非投資建議。")
 
 @st.cache_resource
 def load_kronos():
@@ -15,7 +16,34 @@ def load_kronos():
     model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
     return KronosPredictor(model, tokenizer, max_context=512)
 
-def _download_one(symbol: str):
+def _download_finmind(stock_id: str):
+    url = "https://api.finmindtrade.com/api/v4/data"
+    params = {
+        "dataset": "TaiwanStockPrice",
+        "data_id": stock_id,
+        "start_date": "2020-01-01",
+    }
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    data = resp.json().get("data", [])
+    if not data:
+        return None, None
+    raw = pd.DataFrame(data)
+    df = pd.DataFrame({
+        "timestamps": pd.to_datetime(raw["date"]),
+        "open": raw["open"].astype(float),
+        "high": raw["max"].astype(float),
+        "low": raw["min"].astype(float),
+        "close": raw["close"].astype(float),
+        "volume": raw["Trading_Volume"].astype(float),
+    })
+    df["amount"] = df["close"] * df["volume"]
+    df = df.dropna().reset_index(drop=True)
+    if df.empty:
+        return None, None
+    return df, f"{stock_id} (FinMind)"
+
+def _download_yfinance(symbol: str):
     t = yf.Ticker(symbol)
     raw = t.history(start="2020-01-01", auto_adjust=False)
     if raw is None or raw.empty:
@@ -39,6 +67,19 @@ def _download_one(symbol: str):
 @st.cache_data(ttl=300)
 def fetch_any_stock(user_input: str):
     sym = user_input.strip().upper()
+    errors = []
+
+    tw_match = re.match(r"^(\d{4,6}[A-Z]?)(\.TW|\.TWO)?$", sym)
+    if tw_match:
+        stock_id = tw_match.group(1)
+        try:
+            df, resolved = _download_finmind(stock_id)
+            if df is not None:
+                return df, resolved, None
+            errors.append(f"FinMind {stock_id}: 無資料")
+        except Exception as e:
+            errors.append(f"FinMind {stock_id}: {e}")
+
     if "." in sym or "-" in sym:
         candidates = [sym]
     elif re.match(r"^\d{4,6}[A-Z]?$", sym):
@@ -48,18 +89,20 @@ def fetch_any_stock(user_input: str):
 
     for cand in candidates:
         try:
-            df, resolved = _download_one(cand)
+            df, resolved = _download_yfinance(cand)
             if df is not None:
-                return df, resolved
-        except Exception:
-            continue
-    return None, None
+                return df, resolved, None
+            errors.append(f"yfinance {cand}: 回傳空資料")
+        except Exception as e:
+            errors.append(f"yfinance {cand}: {e}")
+
+    return None, None, " | ".join(errors)
 
 with st.sidebar:
     st.header("參數設定")
-    user_ticker = st.text_input("輸入股票/標的代碼", value="2303", placeholder="例如：2330、0050、NVDA、BTC-USD")
-    lookback = st.slider("參考過去幾天 K 線 (lookback)", min_value=100, max_value=500, value=400, step=20)
-    pred_len = st.slider("預測未來幾天 (pred_len)", min_value=5, max_value=40, value=20, step=5)
+    user_ticker = st.text_input("輸入股票/標的代碼", value="0050", placeholder="例如：2330、2303、0050、NVDA、BTC-USD")
+    lookback = st.slider("參考過去幾天 K 線 (lookback)", min_value=100, max_value=500, value=200, step=20)
+    pred_len = st.slider("預測未來幾天 (pred_len)", min_value=5, max_value=40, value=10, step=5)
     sample_count = st.slider("採樣次數 (越高越穩定但較慢)", min_value=1, max_value=5, value=1)
     run_btn = st.button("開始預測", type="primary", use_container_width=True)
 
@@ -67,10 +110,10 @@ if run_btn:
     if not user_ticker.strip():
         st.warning("請先輸入代碼！")
     else:
-        with st.spinner(f"正在搜尋並抓取 {user_ticker.strip().upper()} 的歷史資料..."):
-            df, resolved_symbol = fetch_any_stock(user_ticker)
+        with st.spinner(f"正在抓取 {user_ticker.strip().upper()} 的歷史資料..."):
+            df, resolved_symbol, err_msg = fetch_any_stock(user_ticker)
             if df is None:
-                st.error(f"找不到 `{user_ticker}` 的資料。如果是台股請確認數字是否正確；美股請輸入英文代號（如 `NVDA`）；加密貨幣請加 `-USD`（如 `BTC-USD`）。")
+                st.error(f"找不到 `{user_ticker}` 的資料。\n\n詳細原因：{err_msg}")
                 st.stop()
 
             if len(df) < lookback:
@@ -97,7 +140,7 @@ if run_btn:
                 sample_count=sample_count,
             )
 
-        st.success(f"已自動匹配代碼：**{resolved_symbol}**（最新交易日：{last_date.strftime('%Y-%m-%d')}，收盤價：{last_close:.2f}）")
+        st.success(f"已取得資料：**{resolved_symbol}**（最新交易日：{last_date.strftime('%Y-%m-%d')}，收盤價：{last_close:.2f}）")
 
         recent_n = min(60, len(df))
         hist_df = df.tail(recent_n)
